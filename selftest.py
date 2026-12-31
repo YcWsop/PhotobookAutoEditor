@@ -102,6 +102,58 @@ for n, im in enumerate([on_wall(1), on_wall(2), on_wall(3), on_wall(4)], 1):
     jpg(im, os.path.join(f4, 'page_%02d.jpg' % n))
 rep4, _ = L.build(f4, os.path.join(work, 'f4.pdf'))
 assert rep4['spreads'] == 0 and rep4['pages'] == 4, rep4
+# --- picture cut in two with the scan's ragged bright paper edge on the cut: the plain rule refuses it, the
+# --- trimmed retry must merge it and hide those columns (real case: 15 spreads in a 220-page book)
+big7 = photo(60, 2 * W, H)
+p7 = Image.new('RGB', (W + 6, H), 'white'); p7.paste(big7.crop((0, 0, W, H)), (0, 0))
+q7 = Image.new('RGB', (W + 6, H), 'white'); q7.paste(big7.crop((W, 0, 2 * W, H)), (6, 0))   # paper edge on the cut side
+f7 = os.path.join(work, 'folder7'); os.makedirs(f7)
+for n, im in enumerate([photo(70), p7, q7, photo(71)], 1):
+    jpg(im, os.path.join(f7, 'page_%02d.jpg' % n))
+rep7, _ = L.build(f7, os.path.join(work, 'f7.pdf'))
+print('RAGGED EDGE ->', {k: (len(v) if isinstance(v, list) else v) for k, v in rep7.items()})
+assert rep7['spreads'] == 1 and rep7['pages'] == 3, rep7
+with pikepdf.open(os.path.join(work, 'f7.pdf')) as pdf7:
+    mb = [float(v) for v in pdf7.pages[1].MediaBox]
+assert abs(mb[2] / mb[3] - (2 * W) / H) < 0.01, mb             # the bright columns are not in the page
+
+# --- what a spread page SHOWS (not just its size): render it and compare with the picture it was cut from
+import pypdfium2 as pdfium
+def shows(pdf_path, n, pic):
+    d = pdfium.PdfDocument(pdf_path); pg = d[n]; w, h = pg.get_size()
+    bm = pg.render(scale=300 / h); r = np.asarray(bm.to_pil().convert('RGB'), np.float32); bm.close(); d.close()
+    ref = np.asarray(pic.convert('RGB').resize((r.shape[1], r.shape[0]), Image.BILINEAR), np.float32)
+    return float(np.abs(r - ref).mean())
+# a white scan margin of 7 columns on BOTH halves at the cut (a printed gutter): merged through the trimmed retry, the
+# white line must be gone and both halves must keep their proportions (the right one was once squeezed and cut short)
+big9 = photo(61, 2 * W, H)
+p9 = Image.new('RGB', (W + 7, H), 'white'); p9.paste(big9.crop((0, 0, W, H)), (0, 0))
+q9 = Image.new('RGB', (W + 7, H), 'white'); q9.paste(big9.crop((W, 0, 2 * W, H)), (7, 0))
+f9 = os.path.join(work, 'folder9'); os.makedirs(f9)
+for n, im in enumerate([photo(72), p9, q9, photo(73)], 1):
+    jpg(im, os.path.join(f9, 'page_%02d.jpg' % n))
+rep9, _ = L.build(f9, os.path.join(work, 'f9.pdf'))
+assert rep9['spreads'] == 1 and rep9['pages'] == 3, rep9
+assert shows(os.path.join(work, 'f9.pdf'), 1, big9) < 12, 'trimmed spread does not show the picture it was cut from'
+# the right half comes FIRST in the file (right-to-left book): the seam decides the order, not the page order
+f10 = os.path.join(work, 'folder10'); os.makedirs(f10)
+for n, im in enumerate([photo(74), big9.crop((W, 0, 2 * W, H)), big9.crop((0, 0, W, H)), photo(75)], 1):
+    jpg(im, os.path.join(f10, 'page_%02d.jpg' % n))
+rep10, _ = L.build(f10, os.path.join(work, 'f10.pdf'))
+assert rep10['spreads'] == 1 and rep10['pages'] == 3, rep10
+assert shows(os.path.join(work, 'f10.pdf'), 1, big9) < 12, 'spread is the wrong way round'
+# --- the two halves scanned at different sizes (one page 1.35x the other): plain rule refuses (heights differ)
+s = 1.35
+big8 = photo(80, round(2 * W * s), round(H * s))
+l8 = big8.crop((0, 0, round(W * s), round(H * s))).resize((W, H), Image.LANCZOS)
+r8 = big8.crop((round(W * s), 0, round(2 * W * s), round(H * s)))
+f8 = os.path.join(work, 'folder8'); os.makedirs(f8)
+for n, im in enumerate([photo(90), l8, r8, photo(91)], 1):
+    jpg(im, os.path.join(f8, 'page_%02d.jpg' % n))
+rep8, _ = L.build(f8, os.path.join(work, 'f8.pdf'))
+print('MIXED SIZE ->', {k: (len(v) if isinstance(v, list) else v) for k, v in rep8.items()})
+assert rep8['spreads'] == 1 and rep8['pages'] == 3, rep8
+
 # --- overlap: one picture scanned as two pages that SHARE a 5 % band (the seam rule cannot see this: the band is duplicated, not continued)
 ov = int(W * 0.05)
 big5 = photo(40, 2 * W - ov, H)
@@ -164,4 +216,28 @@ assert seam_load.THREADS == 4
 order = [os.path.basename(i['path']) for i in L.build(f5, os.path.join(work, 'f5_order.pdf'))[1]]
 assert order == sorted(order, key=L.natkey), order
 print('THREADS ok')
+
+# --- trimming: a printed white border (flat 255) goes, blown-out sky running past the limit stays
+rng = np.random.RandomState(7)
+pic = rng.randint(40, 200, (400, 300, 3)).astype(np.uint8)
+bordered = pic.copy(); bordered[:60] = 255                                   # 15 % flat white band: cut as far as the limit
+sky = pic.copy(); sky[:60] = np.clip(254 + rng.randint(0, 2, (60, 300, 3)), 0, 255)   # same size, 254-255 with noise: picture
+assert auto.trim_box(Image.fromarray(bordered))[1] == int(400 * auto.MAX_TRIM)
+assert auto.trim_box(Image.fromarray(sky))[1] == 0
+sky5 = pic.copy(); sky5[:20] = np.clip(254 + rng.randint(0, 2, (20, 300, 3)), 0, 255)   # 5 % blown-out rows, under the limit
+page = 300 / 400
+assert auto.trim_box(Image.fromarray(sky5))[1] == 20                       # nothing else known: looks like a border
+assert auto.trim_box(Image.fromarray(sky5), page)[1] == 0                  # the book's pages are 3:4 and the crop would not be
+band5 = pic.copy(); band5[:20] = 255
+assert auto.trim_box(Image.fromarray(band5), page)[1] == 20                # a flat printed band is cut either way
+print('TRIM ok')
+
+# --- a one-column light line at a cut (bleached gutter) is cut away with the half-lit column behind it; plain picture edges are not
+import seam_full
+def _strip(first, rest=160.0, w=16, h=300):
+    s = np.full((h, w), rest, np.float32); s[:, 0] = first; return s
+assert seam_full.light_line(_strip(239.0), 'l') == 1 and seam_full.light_line(_strip(239.0)[:, ::-1], 'r') == 1
+assert seam_full.light_line(_strip(165.0), 'l') == 0                       # a slightly brighter edge is picture
+assert seam_full.light_line(_strip(250.0, rest=250.0), 'l') == 0           # white backdrop all the way in
+print('LIGHT LINE ok')
 print('ALL OK')

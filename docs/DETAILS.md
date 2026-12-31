@@ -21,6 +21,15 @@ separate neighbours 0.16 % merged, 0.63 % UNCERTAIN. Spot check on two books (al
 the miss was an old false merge (white page with three small photos next to a portrait), the one extra merge was a real spread the old rule had missed.
 Time per 148-page book 3 s (old rule 15 s).
 
+Second chance for a cut edge that carries the scan's bright paper sliver, or for halves scanned at different sizes
+(`seam_full.edge_match_trim`, `--seam full` only): cut up to 12 columns at each side of the seam, compare the 2 columns just inside,
+resample the row profiles to a common height when the halves differ in size, then run the same row-for-row alignment test.
+A candidate is accepted only if the cut is a step: one column further out (the sliver) must fit clearly worse
+(d0 < 0.6 x that value). Without that condition two smooth neighbours — an overlapping pair, for instance — slide along each other
+and match at any offset; `selftest.py` keeps that case. The trimmed columns are clipped out of the written page.
+On a 220-page book: 15 true spreads the plain rule had missed (none of them even reached the UNCERTAIN queue) merged, and the book's
+one overlapping pair was still handled by `overlap.py`.
+
 Pairs that fail only the strict test (`ratio` < 0.8 and `jump` < 4) are **UNCERTAIN**: they are not merged, a contact sheet is written
 (`%TEMP%\photobook_review\<book>.jpg`, `UNCERTAIN n pair(s)` in the log). Project rule: when really unsure, spend the effort and
 LOOK at the picture. Merge by hand only if the two halves are one picture.

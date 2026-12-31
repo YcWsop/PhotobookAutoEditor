@@ -72,7 +72,10 @@ UNCERTAIN = []          # (info_a, info_b) pairs the rule could not decide; see 
 FLAT = []               # (info_a, info_b, stats) pairs whose seam is a plain colour and nearly equal on both sides: the seam rule
                         # cannot judge them (screening stage, nothing is merged from here automatically)
 FORCE = {}              # frozenset({name_a, name_b}) -> (left name, right name): merges decided from outside (human / AI review)
-OWN_TAG = '_own'         # a page file with this in its name (e.g. a gap-repaired spread) gets a page exactly its own size and is never paired
+TRIM = {}               # frozenset({name_left, name_right}) -> (columns cut from the left half's right edge, from the right half's left edge)
+MARGINS = {}            # page name -> (white columns auto.prepare trimmed off its left edge, off its right edge)
+GUTTER = {}             # frozenset({name_a, name_b}) -> (left name, cut columns of the left half, cut columns of the right half): white-margin pairs (seam_full.gutter_match)
+OWN_TAG = '_own'        # a page file with this in its name (e.g. a gap-repaired spread) gets a page exactly its own size and is never paired
 OVERLAP = True          # arrange(): look for pages that share a narrow band (overlap.py) when the seam rule says no
 FLAT_PSTD, FLAT_WHITE, FLAT_PCORR = 0.5, 235, 0.5   # flat_keep(): constant seam below pstd is queued only if not light; structured seam needs this row-profile correlation
 FLAT_SEAM = 6.0         # a flat pair is queued when the colour difference across the seam is below this
@@ -158,16 +161,54 @@ def flat_keep(fs):
 def spread_order(A, B):
     if A.get('opaque') or B.get('opaque'):
         return None
-    forced = FORCE.get(frozenset((A.get('name'), B.get('name'))))
-    if forced:
-        return (A, B) if forced == (A.get('name'), B.get('name')) else (B, A)
+    key = frozenset((A.get('name'), B.get('name')))
+    forced = FORCE.get(key)
     full = seam_load.FULL        # 'full' version = original 2-px rule at full resolution, else the fast reduced-scale rule
+    if forced:
+        pair = (A, B) if forced == (A.get('name'), B.get('name')) else (B, A)
+        g = GUTTER.get(key)
+        if g:                    # a reviewer names the pair, not always the order: the seam's order wins
+            pair = (A, B) if g[0] == A['name'] else (B, A)
+            TRIM[key] = (g[1], g[2])
+        elif full and 'gRw' in A and 'gRw' in B:
+            side, verdict = seam_full.orient(*pair)       # (a page-number order is wrong in a right-to-left book)
+            if side == 'ba':
+                pair = (pair[1], pair[0])
+            if verdict and verdict[0] in ('trim', 'gutter'):
+                TRIM[key] = (verdict[2], verdict[3])
+        return pair
+    if full and A['h'] > A['w'] and B['h'] > B['w'] and A['h'] == B['h']:
+        # white scan margins at the cut (cut off by prepare, or still there): the row rules cannot judge the flat colour next
+        # to them, so the pair is queued, oriented, for a look; it is never merged from here
+        def margins(X, Y):
+            if X['name'] in MARGINS and Y['name'] in MARGINS:
+                return MARGINS[X['name']][1], MARGINS[Y['name']][0], MARGINS[X['name']][0], MARGINS[Y['name']][1]
+            return None
+        found = [(r, X, Y, tx, ty) for X, Y in ((A, B), (B, A)) for ok, r, tx, ty in [seam_full.gutter_match(X, Y, margins(X, Y))] if ok]
+        if found and not (seam_full.edge_match(A, B)[0] or seam_full.edge_match(B, A)[0]):
+            r, X, Y, tx, ty = min(found, key=lambda t: t[0])
+            if not any(seam_full.edge_match_trim(P, Q)[0] for P, Q in ((A, B), (B, A))):
+                GUTTER[key] = (X['name'], tx, ty)
+                UNCERTAIN.append((X, Y))
+                return None
     ok1, d1 = seam_full.edge_match(A, B) if full else seam_match(A, B)   # A | B
     ok2, d2 = seam_full.edge_match(B, A) if full else seam_match(B, A)   # B | A
     if ok1 and (not ok2 or d1 <= d2):
         return (A, B)
     if ok2:
         return (B, A)
+    # Second chance: the scan's ragged bright edge / a different scan size at the cut. Cut a few columns at the seam
+    # and run the strict row-alignment test again (seam_full.edge_match_trim).
+    if full and A['h'] > A['w'] and B['h'] > B['w']:
+        tries = []
+        for X, Y in ((A, B), (B, A)):
+            ok, d, tx, ty = seam_full.edge_match_trim(X, Y)
+            if ok:
+                tries.append((d, X, Y, tx, ty))
+        if tries:
+            d, X, Y, tx, ty = min(tries, key=lambda t: t[0])
+            TRIM[frozenset((X['name'], Y['name']))] = (tx, ty)
+            return (X, Y)
     # Not merged. If it would pass with a lenient test the rule is unsure: queue the pair for a human/agent look
     # (see write_review_sheet). Rule of the project: when really unsure, spend the effort and look at the picture.
     for X, Y in ((A, B), (B, A)):
@@ -347,6 +388,7 @@ def build(folder, out_pdf):
         i['key'] = i['path']
         i['own_page'] = OWN_TAG in os.path.basename(i['path'])
         i['xo'] = (lambda dst, p=i['path']: make_xobject(dst, p))
+    TRIM.clear()
     rep = arrange(infos, out_pdf, PT)
     rep['folder'] = os.path.basename(folder)
     return rep, infos
@@ -365,8 +407,14 @@ def _page_single_image(pg):
         return None
     c = pg.get('/Contents')
     data = b''.join(x.read_bytes() for x in c) if isinstance(c, pikepdf.Array) else c.read_bytes()
-    if b'BT' in data:   # has text -> leave the page alone
-        return None
+    if b'BT' in data:
+        # Some PDF producers emit an empty BT/ET block on every image page.
+        # Only text-showing operators indicate text that must be preserved.
+        try:
+            if any(str(op.operator) in ('Tj', 'TJ', "'", '"') for op in pikepdf.parse_content_stream(pg)):
+                return None
+        except Exception:
+            return None  # Unknown content must be copied intact.
     return img
 
 
@@ -377,7 +425,11 @@ def _decode_small(img, raw):
         return W, H, d, (lambda o=img: _full_gray(o.read_raw_bytes()))
     im = pikepdf.PdfImage(img).as_pil_image()
     W, H = im.size
-    return W, H, seam_load.derive(im.convert('RGB'), W, H), (lambda o=img: gray(pikepdf.PdfImage(o).as_pil_image()))
+    im = im.convert('RGB')
+    d = seam_load.derive(im, W, H)
+    if seam_load.FULL:
+        d['full'] = seam_full.edges(im)
+    return W, H, d, (lambda o=img: gray(pikepdf.PdfImage(o).as_pil_image()))
 
 
 def pdf_items(src):
@@ -427,6 +479,7 @@ def build_from_pdf(src_path, out_pdf):
     """Re-arrange an existing PDF: merge one-photo-split-over-two-pages, drop blank/ad pages. Source is only read."""
     src = pikepdf.open(src_path)
     items, pt = pdf_items(src)
+    TRIM.clear()
     rep = arrange(items, out_pdf, pt)
     rep['source'] = os.path.basename(src_path)
     rep['pages_in'] = len(items)
@@ -554,10 +607,28 @@ def arrange(infos, out_pdf, pt):
             page_w, page_h = bw, bh
         elif kind == 'spread':
             L, R = it[1], it[2]
-            xl, yl, wl, hl = fit(L['w'], L['h'], PW, PH)
-            xr, yr, wr, hr = fit(R['w'], R['h'], PW, PH)
-            ops = [(xo(L), xl, yl, wl, hl), (xo(R), PW + xr, yr, wr, hr)]
-            page_w, page_h = PW * 2, PH
+            # Preserve each image's aspect ratio and align equal-height edges.
+            # This also works when the two pieces have different widths.
+            wl, wr = PH * L['w'] / L['h'], PH * R['w'] / R['h']
+            tl, tr = TRIM.get(frozenset((L['name'], R['name'])), (0, 0))
+            if not (tl or tr):
+                tl, tr = seam_full.white_line_cut(L, R)                # a white scan margin at the cut shows as a white line: always cut it
+            tl, tr = tl * wl / L['w'], tr * wr / R['w']      # pixels -> points at this page height
+            if tl or tr:                                     # hide the ragged scan edge the merge was based on
+                page_w = wl - tl + wr - tr
+                xd = pikepdf.Dictionary(Im0=xo(L), Im1=xo(R))
+                # clip boxes are  x y w h re  (left: 0 0 wl-tl PH; right: wl-tl 0 wr-tr PH) and the pictures keep their own size
+                # (wl x PH, wr x PH); the right one starts tr to the left of its visible part. (The right half's width/height
+                # used to be passed in the wrong places: it came out squeezed and cut short on every trimmed spread.)
+                cs_ = ('q 0 0 %.4f %.4f re W n %.4f 0 0 %.4f 0 0 cm /Im0 Do Q '
+                       'q %.4f 0 %.4f %.4f re W n %.4f 0 0 %.4f %.4f 0 cm /Im1 Do Q') % (
+                    wl - tl, PH, wl, PH, wl - tl, wr - tr, PH, wr, PH, wl - tl - tr)
+                page = pikepdf.Dictionary(Type=pikepdf.Name.Page, MediaBox=[0, 0, round(page_w, 2), round(PH, 2)],
+                                          Resources=pikepdf.Dictionary(XObject=xd), Contents=pikepdf.Stream(pdf, cs_.encode()))
+                pdf.pages.append(pikepdf.Page(page))
+                continue
+            ops = [(xo(L), 0, 0, wl, PH), (xo(R), wl, 0, wr, PH)]
+            page_w, page_h = wl + wr, PH
         elif kind == 'overlap':
             L, R, m = it[1], it[2], it[3]
             g = overlap.geometry(m, L['w'], L['h'], R['h'])      # pixels of the left image

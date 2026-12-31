@@ -5,7 +5,7 @@
 阶段（详见 README）:
   1 prepare   取图（文件夹顺序，或 PDF 每页的每张图），去空白/广告/重复页，去白边，把主要比例的页统一成该组最大尺寸（没改动的 JPEG 原样复制）
   2 seam      读图并合并被拆成两页的一张图；重叠页（两页共用一条窄带）也在这一步用 overlap.py 找出并拼好。
-              --seam fast = 缩小尺寸的图（默认），--seam full = 完整图 + 原来的 2 像素规则（慢；CUDA 版计划中，未写）
+              --seam fast = 缩小尺寸的图，--seam full = 完整图（默认） + 原来的 2 像素规则（慢；CUDA 版计划中，未写）
   3 flat      接缝是纯色的页对不自动合并；颜色几乎相同的进队列
   4 review    规则判不了的页对（uncertain + flat）交给 ai_hook.review()，返回的页对被合并，其余留在联系表里
   5 gap       中间缺了一条的两页（--gaps 文件点名，或 ai_hook.gaps() 返回页对，不报缝宽）：做成任务单（左右两张原图，gap_repair.py），
@@ -53,20 +53,36 @@ def pdf_images(path, dst):
     return out, skipped
 
 
-def trim_box(im):
-    """crop box without the near-white border (at most MAX_TRIM of each side)"""
+def trim_box(im, aspect=None, tol=0.03):
+    """crop box without the near-white border (at most MAX_TRIM of each side).
+    aspect: the page shape most pages of this book have. A page of that shape whose crop no longer has it was cut somewhere
+    it should not be (a blown-out sky is as white as paper): then only the sides whose outermost line is flat 255 are cut."""
     g = np.asarray(im.convert('L'))
     h, w = g.shape
     rows = (g >= WHITE).mean(axis=1) > 0.995
     cols = (g >= WHITE).mean(axis=0) > 0.995
+    gf = g.astype(np.float32)
 
-    def lead(v, limit):
+    def pure(line):
+        """a printed white border is flat 255; a blown-out window or sky is ~254.5 with a little noise and gradient"""
+        return line.mean() >= 254.8 and line.std() <= 0.3
+
+    def lead(v, limit, line_at):
         n = 0
         while n < limit and n < len(v) and v[n]:
             n += 1
+        # the white run is cut off by the limit and goes on: unless its outermost line is a flat border it is picture content
+        # (blown-out sky, window, water), and cropping it would shift this page against its neighbour in a spread
+        if n >= limit and n < len(v) and v[n] and not pure(line_at(0)):
+            return 0
         return n
-    t, b = lead(rows, int(h * MAX_TRIM)), lead(rows[::-1], int(h * MAX_TRIM))
-    l, r = lead(cols, int(w * MAX_TRIM)), lead(cols[::-1], int(w * MAX_TRIM))
+    sides = [(rows, int(h * MAX_TRIM), lambda i: gf[i]),
+             (rows[::-1], int(h * MAX_TRIM), lambda i: gf[h - 1 - i]),
+             (cols, int(w * MAX_TRIM), lambda i: gf[:, i]),
+             (cols[::-1], int(w * MAX_TRIM), lambda i: gf[:, w - 1 - i])]
+    t, b, l, r = [lead(*sd) for sd in sides]
+    if aspect and (t or b or l or r) and abs(((w - l - r) / (h - t - b)) / aspect - 1) > tol:
+        t, b, l, r = [n if n and pure(sd[2](0)) else 0 for n, sd in zip((t, b, l, r), sides)]
     return (l, t, w - r, h - b)
 
 
@@ -87,23 +103,24 @@ def prepare(paths, work, trim=True):
             rep['ad'] += 1
             continue
         infos.append((p, i['w'], i['h']))
-    boxes = {}
-    for p, w, h in infos:
-        bx = None
-        if trim:
-            with Image.open(p) as im:
-                b = trim_box(im.convert('RGB'))
-            bx = b if (b[2] - b[0], b[3] - b[1]) != (w, h) else None
-        boxes[p] = bx
     # target size: the largest ORIGINAL size among the pages of the most common aspect
     key = lambda w, h: round((w / h) / 0.02)
     modal = Counter(key(w, h) for _, w, h in infos).most_common(1)[0][0] if infos else None
     cls = [(w, h) for _, w, h in infos if key(w, h) == modal]
     TW, TH = max(cls, key=lambda s: s[0] * s[1]) if cls else (0, 0)
+    boxes = {}
+    for p, w, h in infos:
+        bx = None
+        if trim:
+            with Image.open(p) as im:
+                b = trim_box(im.convert('RGB'), TW / TH if key(w, h) == modal else None)
+            bx = b if (b[2] - b[0], b[3] - b[1]) != (w, h) else None
+        boxes[p] = bx
     out = []
     for n, (p, w, h) in enumerate(infos, 1):
         dst = os.path.join(work, 'p%04d.jpg' % n)
         bx = boxes[p]
+        L.MARGINS[os.path.basename(dst)] = (bx[0], w - bx[2]) if bx else (0, 0)   # white columns trimmed off left / right (seam_full.gutter_match)
         inclass = key(w, h) == modal
         if bx is None and (not inclass or (w, h) == (TW, TH)) and p.lower().endswith(('.jpg', '.jpeg')):
             shutil.copy(p, dst)            # nothing to change: the original JPEG bytes
@@ -181,6 +198,7 @@ def process(unit, out_dir, seam, trim, gap_file=None, force=False):
             paths, skipped = L.list_images(unit), 0
         pages = os.path.join(work, 'pages')
         os.makedirs(pages)
+        L.GUTTER.clear(); L.TRIM.clear(); L.MARGINS.clear()      # page names (p0001.jpg ...) repeat from book to book
         files, rep = prepare(paths, pages, trim)
         rep['pages_without_image'] = skipped
         print('1 prepare:', json.dumps(rep), flush=True)
@@ -230,17 +248,49 @@ def process(unit, out_dir, seam, trim, gap_file=None, force=False):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def process_rendered(unit, out_dir, force=False, remove_ads=False, ocr_ads=False, max_distance=1, align_height=False, corner_page_numbers=False):
+    """Process an existing PDF without flattening its page content."""
+    import rendered_pdf_pipeline as rendered
+    name=os.path.splitext(os.path.basename(unit))[0]
+    target=os.path.join(out_dir,name+'.pdf')
+    if os.path.abspath(unit)==os.path.abspath(target):
+        raise ValueError('output must not overwrite the source PDF')
+    if os.path.exists(target) and not force:
+        print('SKIP (output exists, use --force to redo):',name,flush=True);return
+    fd,tmp=tempfile.mkstemp(prefix='rendered_',suffix='.pdf',dir=out_dir)
+    os.close(fd)
+    try:
+        n,pairs,blank,ads=rendered.analyse_document(unit,max_distance,align_height,remove_ads,ocr_ads,corner_page_numbers)
+        removed=sorted(set(blank)|set(ads))
+        rendered.write_pdf(unit,tmp,pairs,align_height,removed)
+        rendered.verify_spreads(unit,tmp,pairs,delete_pages=removed)
+        os.replace(tmp,target)
+        print('OK',name,':',n,'input pages,',len(pairs),'spreads,',len(blank),'blank,',len(ads),'ads ->',target,flush=True)
+    finally:
+        if os.path.exists(tmp):os.remove(tmp)
+
+
 def main():
     sys.stdout.reconfigure(errors='replace')
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('inputs', nargs='+', help='folders of images and/or PDF files')
     ap.add_argument('--out', help='output folder (default: <first input dir>/arranged)')
-    ap.add_argument('--seam', choices=('fast', 'full'), default='fast')
+    ap.add_argument('--seam', choices=('fast', 'full'), default='full', help='full-resolution edges by default; fast uses reduced images')
     ap.add_argument('--no-trim', action='store_true', help='do not trim white borders')
     ap.add_argument('--no-overlap', action='store_true', help='do not look for overlapping pages')
     ap.add_argument('--gaps', help='JSON file listing pairs with a missing band between them (see gap_repair.py)')
     ap.add_argument('--force', action='store_true', help='redo books whose output PDF already exists')
+    ap.add_argument('--rendered-pdf', action='store_true', help='analyse PDF page renderings, preserving complex page content')
+    ap.add_argument('--remove-ads', action='store_true', help='remove known ad templates in rendered-PDF mode')
+    ap.add_argument('--ocr-ads', action='store_true', help='OCR near-matching ad candidates in rendered-PDF mode (Windows)')
+    ap.add_argument('--max-distance', type=int, default=1, help='maximum page distance for rendered-PDF spread candidates')
+    ap.add_argument('--align-height', action='store_true', help='equalise spread heights proportionally in rendered-PDF mode')
+    ap.add_argument('--corner-page-numbers', action='store_true', help='match facing pages using printed corner page numbers')
     a = ap.parse_args()
+    if a.ocr_ads and not a.remove_ads: ap.error('--ocr-ads requires --remove-ads')
+    if (a.remove_ads or a.ocr_ads or a.max_distance!=1 or a.align_height or a.corner_page_numbers) and not a.rendered_pdf:
+        ap.error('ad, page-distance and alignment options require --rendered-pdf')
+    if a.max_distance<1: ap.error('--max-distance must be at least 1')
     L.OVERLAP = not a.no_overlap
     for u in a.inputs:
         if u.lower().endswith('.zip'):
@@ -249,7 +299,10 @@ def main():
     out = a.out or os.path.join(os.path.dirname(first), 'arranged')
     os.makedirs(out, exist_ok=True)
     for u in a.inputs:
-        process(u, out, a.seam, not a.no_trim, a.gaps, a.force)
+        if a.rendered_pdf and os.path.isfile(u) and u.lower().endswith('.pdf'):
+            process_rendered(u,out,a.force,a.remove_ads,a.ocr_ads,a.max_distance,a.align_height,a.corner_page_numbers)
+        else:
+            process(u, out, a.seam, not a.no_trim, a.gaps, a.force)
 
 
 if __name__ == '__main__':

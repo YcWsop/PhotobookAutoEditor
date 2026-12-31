@@ -24,7 +24,7 @@ def pool():
     return _POOL
 
 
-FULL = False    # True: decode at full size and also keep the full-resolution edge columns (seam_full)
+FULL = True     # True: decode at full size and also keep the full-resolution edge columns (seam_full)
 AN_H = 272      # analysis height in rows
 THUMB_H = 320   # review thumbnail height
 
