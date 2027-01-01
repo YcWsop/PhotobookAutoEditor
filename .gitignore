@@ -10,6 +10,8 @@ secrets*
 ai_config*
 arranged/
 *.work/
+film_wb/inbox/
+film_wb/reports/
 
 # older local-only pipelines (not published)
 pipeline.py

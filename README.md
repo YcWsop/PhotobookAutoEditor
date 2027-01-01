@@ -168,6 +168,7 @@ python gap_repair.py compose 任务单.json 中间一条.png 成品.jpg        #
 | `overlap_stitch.py` | 对已有的 PDF 做重叠页拼接（单独使用） |
 | `merge_pages.py`、`verify_spreads.py` | 按决定合并页；用当前规则复查已合并的跨页 |
 | `selftest.py` | 合成数据的回归测试 |
+| `film_wb/` | 独立的小工具：读 PDF 里残留的 EXIF、分析白平衡、估计打光和机位（见 [film_wb/README.md](film_wb/README.md)） |
 | `ads/` | 广告页参考图，往里放一张样图就能识别新的广告页 |
 
 各工具的详细说明和规则背后的实测数据见 [docs/DETAILS.md](docs/DETAILS.md)（英文）。
