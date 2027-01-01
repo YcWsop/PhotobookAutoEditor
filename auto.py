@@ -27,6 +27,7 @@ import gap_repair
 
 PAT = re.compile(rb'([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+cm\s+/(\w+)\s+Do')
 WHITE, MAX_TRIM = 240, 0.08
+EDGE_STEP = 6.0   # trim_box: grey levels by which the picture must be darker than an off-white border next to it
 
 
 def pdf_images(path, dst):
@@ -75,6 +76,11 @@ def trim_box(im, aspect=None, tol=0.03):
         # (blown-out sky, window, water), and cropping it would shift this page against its neighbour in a spread
         if n >= limit and n < len(v) and v[n] and not pure(line_at(0)):
             return 0
+        # an off-white run is paper only if it ends in a step; a blown-out window fades into the picture (250 -> 248)
+        if 0 < n < len(v) and not pure(line_at(0)):
+            inside = min(line_at(i).mean() for i in range(n, min(n + 8, len(v))))
+            if np.mean([line_at(i).mean() for i in range(n)]) - inside < EDGE_STEP:
+                return 0
         return n
     sides = [(rows, int(h * MAX_TRIM), lambda i: gf[i]),
              (rows[::-1], int(h * MAX_TRIM), lambda i: gf[h - 1 - i]),

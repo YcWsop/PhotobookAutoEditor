@@ -230,6 +230,13 @@ assert auto.trim_box(Image.fromarray(sky5))[1] == 20                       # not
 assert auto.trim_box(Image.fromarray(sky5), page)[1] == 0                  # the book's pages are 3:4 and the crop would not be
 band5 = pic.copy(); band5[:20] = 255
 assert auto.trim_box(Image.fromarray(band5), page)[1] == 20                # a flat printed band is cut either way
+# a blown-out window at the top that fades slowly into the picture: few near-white rows, page shape hardly changes, still not cut;
+# the same off-white tone ending in a step is a scanned paper margin and is cut
+fade = np.repeat(np.clip(250 - 0.5 * np.arange(400), 60, 250)[:, None], 300, 1).astype(np.uint8)
+assert auto.trim_box(Image.fromarray(np.dstack([fade] * 3)), page)[1] == 0
+paper = np.full((400, 300, 3), 120, np.uint8)
+paper[:8] = 250
+assert auto.trim_box(Image.fromarray(paper), page)[1] == 8
 print('TRIM ok')
 
 # --- a one-column light line at a cut (bleached gutter) is cut away with the half-lit column behind it; plain picture edges are not
